@@ -1,6 +1,6 @@
 @echo off
 setlocal
-set "VERSION=12b (desktop shortcuts fix)"
+set "VERSION=13"
 rem Copies the "maxrank" mod into Call of Duty 4's Mods folder.
 rem Program Files needs admin rights, so this asks for them once.
 

@@ -24,6 +24,7 @@ $MainCfg  = Join-Path $ModDir "maxrank_server.cfg"
 $PwCfg    = Join-Path $ModDir "passwords.cfg"
 $StartBat = Join-Path $GameDir "Start-MaxRank-Server.bat"
 $Port     = 28960
+$MaxRankVersion = "13"   # this copy's mod version (set by the release build)
 
 $MapNames = [ordered]@{
     mp_backlot = "Backlot"; mp_bloc = "Bloc"; mp_bog = "Bog"; mp_broadcast = "Broadcast"
@@ -130,6 +131,7 @@ function Stop-Server {
 # Sends a console command to the running server over rcon (UDP, localhost).
 # Returns Ok (server answered and accepted the password), Text (its answer
 # without colour codes) and Message (a line for the status bar).
+$script:LastRcon = [Environment]::TickCount - 10000
 function Invoke-Rcon([string]$command, [string]$password = "") {
     $result = [pscustomobject]@{ Ok = $false; Text = ""; Message = "" }
     $pw = $password
@@ -138,14 +140,24 @@ function Invoke-Rcon([string]$command, [string]$password = "") {
         $result.Message = "Set an rcon password on the Server tab (and restart the server) to use live controls."
         return $result
     }
+    # CoD4 silently drops an rcon packet that comes less than ~0.5 s after the
+    # previous one from the same address, so keep them at least 0.7 s apart.
+    $wait = 700 - ([Environment]::TickCount - $script:LastRcon)
+    if ($wait -gt 0 -and $wait -le 700) { Start-Sleep -Milliseconds $wait }
     $udp = New-Object Net.Sockets.UdpClient
     try {
+        $script:LastRcon = [Environment]::TickCount
         $udp.Client.ReceiveTimeout = 1500
         $bytes = [byte[]](255, 255, 255, 255) + $Latin1.GetBytes("rcon $pw $command")
         [void]$udp.Send($bytes, $bytes.Length, "127.0.0.1", $Port)
         $ep = New-Object Net.IPEndPoint ([Net.IPAddress]::Any, 0)
         $resp = $udp.Receive([ref]$ep)
         $text = $Latin1.GetString($resp, 4, $resp.Length - 4) -replace '^print\n', ''
+        # long answers (status, serverinfo) come in several packets
+        while ($udp.Client.Poll(300000, [Net.Sockets.SelectMode]::SelectRead)) {
+            $resp = $udp.Receive([ref]$ep)
+            $text += $Latin1.GetString($resp, 4, $resp.Length - 4) -replace '^print\n', ''
+        }
         $result.Text = ($text -replace '\^\d', '').Trim()
         if ($result.Text -match 'Invalid password|Bad rcon') {
             $result.Message = "The server refused the rcon password. If you just changed it, press Save + restart server."
@@ -170,6 +182,61 @@ function Get-RconDvar([string]$name) {
     $r = Invoke-Rcon $name
     if ($r.Ok -and $r.Text -match 'is:\s*"([^"]*)"') { return $Matches[1].Trim() }
     return $null
+}
+
+# Mod version of the running server ("v13"), or a note if it can't be read.
+function Get-ServerVersion {
+    $r = Invoke-Rcon "maxrank_version"
+    if (-not $r.Ok) { return $null }
+    if ($r.Text -match 'is:\s*"([^"]+)"') { return "v" + $Matches[1].Trim() }
+    return "older than v13"
+}
+
+# Players from rcon "status". Returns a message string if the server didn't answer.
+function Get-StatusPlayers {
+    $r = Invoke-Rcon "status"
+    if (-not $r.Ok) { return $r.Message }
+    $list = @()
+    $nameAt = -1
+    foreach ($line in ($r.Text -split "`n")) {
+        # the guid column is blank for bots, so the name is found by the header's position
+        if ($line -match '^num\s+score') { $nameAt = $line.IndexOf("name"); continue }
+        if ($nameAt -lt 0 -or $line.Length -le $nameAt) { continue }
+        $front = $line.Substring(0, $nameAt); $rest = $line.Substring($nameAt)
+        if ($rest -notmatch '^(.+?)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(\d+)\s*$') { continue }
+        $name = $Matches[1].Trim(); $addr = $Matches[3]
+        if ($front -notmatch '^\s*(\d+)\s+(-?\d+)\s+(\d+|CNCT|ZMBI)\b') { continue }
+        if ($Matches[3] -eq 'ZMBI') { continue }   # just left, slot frees up in a moment
+        $list += [pscustomobject]@{
+            Num = [int]$Matches[1]; Score = $Matches[2]; Ping = $Matches[3]
+            Name = $name; Bot = ($addr -match '^0{8}\.|^bot$'); Version = ""
+        }
+    }
+    return ,$list
+}
+
+# Adds the mod version each player started the game with. Play-MaxRank.bat (the
+# COD4 MAXRANK shortcut) sends it to the server as the userinfo key "maxrank_ver".
+function Get-Players {
+    $list = Get-StatusPlayers
+    if ($list -is [string]) { return $list }
+    foreach ($p in $list) {
+        if ($p.Bot) { $p.Version = "bot"; continue }
+        $u = Invoke-Rcon ('dumpuser "' + $p.Name + '"')
+        if ($u.Text -match '(?m)^maxrank_ver\s+(\S+)') { $p.Version = "v" + $Matches[1] }
+        elseif ($u.Text -match 'userinfo') { $p.Version = "unknown: before v13, or not started with COD4 MAXRANK" }
+        else { $p.Version = "?" }
+    }
+    return ,$list
+}
+
+# Bots that stay through a map change get stuck connecting, so the mod takes them
+# off first (scr_bots -2) and adds them back once the new map has loaded.
+function Invoke-MapChange([string]$command) {
+    $r = Invoke-Rcon "set scr_bots -2"
+    if (-not $r.Ok) { return $r }
+    Start-Sleep -Milliseconds 1300
+    return Invoke-Rcon $command
 }
 
 if ($NoGui) { return }
@@ -216,8 +283,8 @@ function Set-Num($num, [string]$value) {
 }
 
 $form = New-Object Windows.Forms.Form
-$form.Text = "MaxRank Server Control"
-$form.ClientSize = New-Object Drawing.Size (560, 614)
+$form.Text = "MaxRank Server Control  v$MaxRankVersion"
+$form.ClientSize = New-Object Drawing.Size (560, 650)
 $form.FormBorderStyle = "FixedSingle"
 $form.MaximizeBox = $false
 $form.StartPosition = "CenterScreen"
@@ -351,7 +418,7 @@ $btnRestart = New-Ctl Button $form 146 506 130 30 "Save + restart server"
 $btnStart   = New-Ctl Button $form 284 506 130 30 "Start server"
 $btnStop    = New-Ctl Button $form 422 506 130 30 "Stop server"
 
-$live = New-Ctl GroupBox $form 8 542 544 64 "Running server (live, no restart)"
+$live = New-Ctl GroupBox $form 8 542 544 100 "Running server (live, no restart)"
 $btnApply   = New-Ctl Button $live 8 24 100 30 "Send settings"
 $btnRestMap = New-Ctl Button $live 114 24 92 30 "Restart map"
 $btnNext    = New-Ctl Button $live 212 24 84 30 "Next map"
@@ -360,6 +427,8 @@ $botNum = New-Num $live 340 28 1 17
 $botNum.Width = 46; $botNum.Value = 5
 $btnBots = New-Ctl Button $live 392 24 70 30 "Add"
 $btnKick = New-Ctl Button $live 468 24 68 30 "Kick all"
+$btnPlayers = New-Ctl Button $live 8 60 100 30 "Players"
+$lblVer = New-Ctl Label $live 114 67 422 20 ""
 
 $tip = New-Object Windows.Forms.ToolTip
 $tip.SetToolTip($btnSave, "Saves the settings. A running server uses them after a restart (or after Send settings).")
@@ -367,6 +436,7 @@ $tip.SetToolTip($btnApply, "Saves and sends the settings to the running server, 
 $tip.SetToolTip($btnRestMap, "Reloads the current map so new settings apply now (fresh Gun Game list).`nEveryone reconnects automatically.")
 $tip.SetToolTip($btnNext, "Ends the current map and loads the next one in the rotation (use after changing the mode).")
 $tip.SetToolTip($btnBots, "Adds test bots. They stand still and respawn.")
+$tip.SetToolTip($btnPlayers, "Lists who is on the server and which MaxRank version each player has.")
 
 # ---------------------------------------------------------------- load / save
 
@@ -540,23 +610,83 @@ $btnApply.Add_Click({
 $btnRestMap.Add_Click({
     $map = Get-RconDvar "mapname"
     if (-not $map -or $map -notmatch '^mp_\w+$') { Update-Status (Invoke-Rcon "mapname").Message; return }
-    $r = Invoke-Rcon "map $map"
+    $r = Invoke-MapChange "map $map"
     if ($r.Ok) { Update-Status "Reloading $map with the new settings. Players reconnect automatically." }
     else { Update-Status $r.Message }
 })
 $btnNext.Add_Click({
-    $r = Invoke-Rcon "map_rotate"
+    $r = Invoke-MapChange "map_rotate"
     if ($r.Ok) { $script:ModeChanged = $false; Update-Status "Loading the next map." } else { Update-Status $r.Message }
 })
 $btnBots.Add_Click({ Update-Status (Send-Rcon "set scr_bots $([int]$botNum.Value)") })
-$btnKick.Add_Click({ Update-Status (Send-Rcon "set scr_bots -1") })
+$btnKick.Add_Click({
+    $r = Invoke-Rcon "set scr_bots -1"
+    if (-not $r.Ok) { Update-Status $r.Message; return }
+    # bots stuck connecting are not in the game yet, so kick them by slot
+    Start-Sleep -Milliseconds 1300
+    $players = Get-StatusPlayers
+    if ($players -isnot [string]) {
+        foreach ($p in @($players | Where-Object { $_.Bot })) { [void](Invoke-Rcon "clientkick $($p.Num)") }
+    }
+    Update-Status "Bots kicked."
+})
+
+function Update-ServerVersion {
+    $v = Get-ServerVersion
+    if (-not $v) { return $false }
+    if ($v -eq "v$MaxRankVersion") {
+        $lblVer.ForeColor = [Drawing.Color]::DarkGreen
+        $lblVer.Text = "Server runs MaxRank $v (same as installed)."
+    } else {
+        $lblVer.ForeColor = [Drawing.Color]::DarkRed
+        $lblVer.Text = "Server runs MaxRank $v, installed is v$MaxRankVersion. Use Save + restart server."
+    }
+    return $true
+}
+
+$btnPlayers.Add_Click({
+    Update-Status "Checking players..."
+    [Windows.Forms.Application]::DoEvents()
+    [void](Update-ServerVersion)
+    $players = Get-Players
+    if ($players -is [string]) { Update-Status $players; return }
+    Update-Status ""
+
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = "Players"
+    $dlg.ClientSize = New-Object Drawing.Size (520, 330)
+    $dlg.FormBorderStyle = "FixedDialog"; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = "CenterParent"; $dlg.Font = $font
+    [void](New-Ctl Label $dlg 10 10 500 36 ($lblVer.Text + "`nPlayers who show an old version should run the newest Install.bat."))
+    $lv = New-Ctl ListView $dlg 10 50 500 236
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.HeaderStyle = "Nonclickable"
+    [void]$lv.Columns.Add("Player", 150); [void]$lv.Columns.Add("Score", 50)
+    [void]$lv.Columns.Add("Ping", 50); [void]$lv.Columns.Add("MaxRank version", 245)
+    foreach ($p in $players) {
+        $item = New-Object Windows.Forms.ListViewItem ($p.Name)
+        [void]$item.SubItems.Add($p.Score); [void]$item.SubItems.Add($p.Ping); [void]$item.SubItems.Add($p.Version)
+        if ($p.Version -match '^v' -and $p.Version -ne "v$MaxRankVersion") { $item.ForeColor = [Drawing.Color]::DarkRed }
+        [void]$lv.Items.Add($item)
+    }
+    if (-not $players.Count) { [void]$lv.Items.Add("(nobody on the server)") }
+    $ok = New-Ctl Button $dlg 420 294 90 28 "Close"
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $ok
+    $ok.Add_Click({ $dlg.Close() })
+    [void]$dlg.ShowDialog($form)
+})
 
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 3000
 $timer.Add_Tick({
     $running = (Get-ServerProcess).Count -gt 0
     if ($running -ne $live.Enabled) { Update-Status }
+    if (-not $running) { $script:VerKnown = $false; $script:VerTries = 0; $lblVer.Text = "" }
+    elseif (-not $script:VerKnown -and $script:VerTries -lt 6) {
+        $script:VerTries++
+        $script:VerKnown = Update-ServerVersion
+    }
 })
+$script:VerKnown = $false; $script:VerTries = 0
 
 Load-Settings
 Update-Status

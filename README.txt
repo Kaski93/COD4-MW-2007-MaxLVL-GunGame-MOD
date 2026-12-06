@@ -1,5 +1,5 @@
-CoD4 MaxRank mod (for private games with friends)
-=================================================
+CoD4 MaxRank mod v13 (for private games with friends)
+=====================================================
 
 What it does
   Anyone who joins a server running this mod is raised to the top rank
@@ -18,13 +18,13 @@ Install (everyone)
 
 Play
   Host:
-  1. Start the game with Play-MaxRank.bat (in the game folder),
-     or open the game and pick  Mods > maxrank > Launch.
+  1. Start the game with the COD4 MAXRANK desktop shortcut
+     (or Play-MaxRank.bat in the game folder).
   2. Multiplayer > Start New Server, pick a map, start.
   3. You should see "Max rank unlocked!" when you join.
 
   Friends:
-  1. Start with Play-MaxRank.bat too, then join the host
+  1. Start with the COD4 MAXRANK shortcut too, then join the host
      (LAN list, or console:  connect <host IP>).
   2. Once you see "Max rank unlocked!", the rank is on your profile.
      Finish or leave the match and restart the game to see it in menus.
@@ -72,6 +72,8 @@ Server Control window (easiest)
                    (fresh Gun Game list; players reconnect by themselves)
     Next map       loads the next map (use it after changing the mode)
     Add / Kick all test bots
+    Players        who is on the server and which MaxRank version each
+                   player has (see Versions below)
   Only max players and LAN/Internet need Save + restart server.
 
 Gun Game
@@ -103,9 +105,27 @@ Testing alone (bots)
   Type in the server console window (or  rcon set ...  from the game):
      set scr_bots 5      adds 5 bots
      set scr_bots -1     kicks all bots
+  Bots leave when a map ends and come back on the next one (bots that
+  stayed through a map change used to get stuck "connecting").
   Bots stand still and respawn, so you can shoot your way through the
   whole Gun Game list and win with the knife. They don't fight back,
   and they don't get the max rank boost.
+
+Versions
+  Every release has one number (this is v13). You can see it:
+  - Install.bat says "Installed maxrank mod version 13" at the end.
+  - The Server Control window title, and under its live buttons:
+    "Server runs MaxRank v13". Red means the running server is older
+    than what is installed: press Save + restart server.
+  - In game: "MaxRank v13 server" in the corner when you spawn, and
+    maxrank_version in the server browser's server info.
+  - Players button in Server Control: the version each player has.
+    The COD4 MAXRANK shortcut tells the server your version. "unknown"
+    means an install from before v13, or the game was started some
+    other way (the Mods menu): have them run the newest Install.bat and
+    start with the shortcut.
+  The max rank, Gun Game and bot code all runs on the server, so the
+  host's version is the one that decides what happens in the game.
 
 Uninstall
   Delete  <game folder>\Mods\maxrank  (and Play-MaxRank.bat,
