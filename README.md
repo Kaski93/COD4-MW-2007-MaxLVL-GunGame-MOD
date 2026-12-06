@@ -1,4 +1,4 @@
-CoD4 MaxRank mod (for private games with friends)
+Version 13 CoD4 MaxRank mod (for private games with friends)
 =================================================
 
 Made 100% with Claude Code and may have errors. Everything should work just like advertised. Let me know, if there is a problem.
