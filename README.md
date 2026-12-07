@@ -15,7 +15,7 @@ A mod for **Call of Duty 4: Modern Warfare** (PC) for private games with friends
 
 ## Install
 
-1. Download `CoD4-MaxRank.zip` from the [Releases](../../releases) page and unzip it (right-click → **Extract All**).
+1. Download `COD4-MW-2007-MaxLVL-GunGame-MOD-main.zip` from the [Releases](../../releases) page and unzip it (right-click → **Extract All**).
 2. Double-click **`Install.bat`** and click **Yes** when Windows asks.
 3. You get three shortcuts on your desktop:
 
