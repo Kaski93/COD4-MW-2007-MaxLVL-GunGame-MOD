@@ -1,4 +1,4 @@
-CoD4 MaxRank mod v13 (for private games with friends)
+CoD4 MaxRank mod v16 (for private games with friends)
 =====================================================
 
 What it does
@@ -63,17 +63,34 @@ Server Control window (easiest)
   Double-click Server-Control.bat in the game folder (click Yes on the
   admin prompt). Tabs:
     Gun Game     on/off, random weapons, length, kills per weapon, rules
-    Maps & Mode  Gun Game / TDM / Mixed, which maps and in what order
-    Server       name, max players, LAN/Internet, max rank, passwords
+    Maps & Mode  Gun Game / TDM / Mixed, which maps and in what order,
+                 TDM and FFA score limits, one time limit for all modes
+    Gameplay     max rank, friendly fire, killcam, hardcore, radar, old school;
+                 respawn delay, watching while dead and spawn protection,
+                 one setting for normal and one for hardcore (the Hardcore
+                 tick picks which). Spawn protection = no damage for a few
+                 seconds after spawning; ends when the player shoots,
+                 throws a grenade or knifes someone.
+    Server       name, max players, LAN/Internet, passwords
   Buttons: Save, Save + restart server, Start, Stop.
   Live, without restarting the server (needs an rcon password):
     Send settings  passwords, server name and limits change at once
     Restart map    reloads the current map so everything else applies now
                    (fresh Gun Game list; players reconnect by themselves)
     Next map       loads the next map (use it after changing the mode)
+    Map + Mode     pick any map and any mode (Gun Game, Free-for-all,
+      Load map now Team Deathmatch, Search & Destroy, Domination,
+                   Headquarters, Sabotage) and load it right away.
+                   Only that map is played this way; after it the server
+                   goes on with the normal rotation.
+    Back to rotation  goes back to the saved rotation right away,
+                   from its first map
     Add / Kick all test bots
     Players        who is on the server and which MaxRank version each
                    player has (see Versions below)
+                   Kick: the player can join again right away.
+                   Kick + ban: kept out (by name) until you press Unban in
+                   the banned list, or the server restarts.
   Only max players and LAN/Internet need Save + restart server.
 
 Gun Game
@@ -112,7 +129,7 @@ Testing alone (bots)
   and they don't get the max rank boost.
 
 Versions
-  Every release has one number (this is v13). You can see it:
+  Every release has one number (this is v16). You can see it:
   - Install.bat says "Installed maxrank mod version 13" at the end.
   - The Server Control window title, and under its live buttons:
     "Server runs MaxRank v13". Red means the running server is older

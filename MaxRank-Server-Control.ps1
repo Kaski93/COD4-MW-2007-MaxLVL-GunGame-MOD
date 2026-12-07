@@ -24,7 +24,7 @@ $MainCfg  = Join-Path $ModDir "maxrank_server.cfg"
 $PwCfg    = Join-Path $ModDir "passwords.cfg"
 $StartBat = Join-Path $GameDir "Start-MaxRank-Server.bat"
 $Port     = 28960
-$MaxRankVersion = "13"   # this copy's mod version (set by the release build)
+$MaxRankVersion = "16"   # this copy's mod version (set by the release build)
 
 $MapNames = [ordered]@{
     mp_backlot = "Backlot"; mp_bloc = "Bloc"; mp_bog = "Bog"; mp_broadcast = "Broadcast"
@@ -34,6 +34,18 @@ $MapNames = [ordered]@{
     mp_farm = "Downpour"; mp_killhouse = "Killhouse"; mp_overgrown = "Overgrown"
     mp_pipeline = "Pipeline"; mp_shipment = "Shipment"; mp_showdown = "Showdown"
     mp_strike = "Strike"; mp_vacant = "Vacant"
+}
+
+# Modes for "Load map". Gun Game and Free-for-all are both the dm game type;
+# scr_gungame_once tells the mod which one to play (for that map only).
+$GameModes = [ordered]@{
+    "Gun Game"         = @{ Type = "dm"; GunGame = "1" }
+    "Free-for-all"     = @{ Type = "dm"; GunGame = "0" }
+    "Team Deathmatch"  = @{ Type = "war" }
+    "Search & Destroy" = @{ Type = "sd" }
+    "Domination"       = @{ Type = "dom" }
+    "Headquarters"     = @{ Type = "koth" }
+    "Sabotage"         = @{ Type = "sab" }
 }
 
 # ---------------------------------------------------------------- config files
@@ -232,11 +244,64 @@ function Get-Players {
 
 # Bots that stay through a map change get stuck connecting, so the mod takes them
 # off first (scr_bots -2) and adds them back once the new map has loaded.
-function Invoke-MapChange([string]$command) {
+function Invoke-MapChange([string]$command, [string[]]$before = @()) {
+    # settings for the new map go first: if one fails, nothing changes
+    foreach ($c in $before) {
+        $r = Invoke-Rcon $c
+        if (-not $r.Ok) { return $r }
+    }
     $r = Invoke-Rcon "set scr_bots -2"
     if (-not $r.Ok) { return $r }
     Start-Sleep -Milliseconds 1300
     return Invoke-Rcon $command
+}
+
+# Starts the saved mode's rotation again from its first map, right away.
+function Invoke-BackToRotation {
+    $mode = Get-Mode (Read-Cfg $MainCfg)
+    return Invoke-MapChange "map_rotate" @("set scr_gungame_once `"`"", "exec mode_$mode.cfg")
+}
+
+# ---- kick / ban. The mod (_rank.gsc) keeps out every name in scr_maxrank_bans
+# (joined with "|", compared without colour codes). Lasts until Unban or a server restart.
+function Get-PlainName([string]$name) { return ($name -replace '\^\d', '' -replace '[|"]', '') }
+
+# Banned names, or $null if the server didn't answer.
+function Get-Bans {
+    $r = Invoke-Rcon "scr_maxrank_bans"
+    if (-not $r.Ok) { return $null }
+    $list = @()
+    if ($r.Text -match 'is:\s*"([^"]*)"') { $list = @($Matches[1] -split '\|' | Where-Object { $_ }) }
+    return ,$list
+}
+
+function Set-Bans([string[]]$names) {
+    return Invoke-Rcon ("set scr_maxrank_bans `"" + ($names -join '|') + "`"")
+}
+
+# Kicks one player (by status slot number). With -Ban they can't come back until unbanned.
+function Invoke-Kick($player, [switch]$Ban) {
+    if ($Ban) {
+        $bans = Get-Bans
+        if ($null -eq $bans) { return Invoke-Rcon "scr_maxrank_bans" }
+        $name = Get-PlainName $player.Name
+        $r = Set-Bans (@($bans | Where-Object { $_ -ne $name }) + $name)
+        if (-not $r.Ok) { return $r }
+    }
+    return Invoke-Rcon "clientkick $($player.Num)"
+}
+
+function Invoke-Unban([string]$name) {
+    $bans = Get-Bans
+    if ($null -eq $bans) { return Invoke-Rcon "scr_maxrank_bans" }
+    return Set-Bans @($bans | Where-Object { $_ -ne $name })
+}
+
+# Loads one map in one mode now. The rotation goes on from there after it.
+function Invoke-LoadMap([string]$map, [string]$modeName) {
+    $m = $GameModes[$modeName]
+    $once = if ($m.GunGame) { $m.GunGame } else { "" }
+    return Invoke-MapChange "map $map" @("set scr_gungame_once `"$once`"", "set g_gametype $($m.Type)")
 }
 
 if ($NoGui) { return }
@@ -284,7 +349,7 @@ function Set-Num($num, [string]$value) {
 
 $form = New-Object Windows.Forms.Form
 $form.Text = "MaxRank Server Control  v$MaxRankVersion"
-$form.ClientSize = New-Object Drawing.Size (560, 650)
+$form.ClientSize = New-Object Drawing.Size (560, 686)
 $form.FormBorderStyle = "FixedSingle"
 $form.MaximizeBox = $false
 $form.StartPosition = "CenterScreen"
@@ -295,6 +360,7 @@ if (Test-Path -LiteralPath $iconPath) { $form.Icon = [Drawing.Icon]::ExtractAsso
 $tabs = New-Ctl TabControl $form 8 8 544 452
 $tabGG     = New-Object Windows.Forms.TabPage "Gun Game";     $tabs.TabPages.Add($tabGG)
 $tabMaps   = New-Object Windows.Forms.TabPage "Maps & Mode";  $tabs.TabPages.Add($tabMaps)
+$tabPlay   = New-Object Windows.Forms.TabPage "Gameplay";     $tabs.TabPages.Add($tabPlay)
 $tabServer = New-Object Windows.Forms.TabPage "Server";       $tabs.TabPages.Add($tabServer)
 
 # ---- Gun Game tab
@@ -338,9 +404,9 @@ $modeMixed = New-Ctl RadioButton $tabMaps 356 34 170 22 "Mixed (TDM + GG)"
 
 [void](New-Heading $tabMaps 70 "Maps  (ticked maps are played top to bottom)")
 [void](New-Ctl Label $tabMaps 16 94 240 20 "Gun Game maps")
-$listGG = New-Ctl CheckedListBox $tabMaps 16 114 200 250
+$listGG = New-Ctl CheckedListBox $tabMaps 16 114 200 226
 [void](New-Ctl Label $tabMaps 280 94 240 20 "Team Deathmatch maps")
-$listTDM = New-Ctl CheckedListBox $tabMaps 280 114 200 250
+$listTDM = New-Ctl CheckedListBox $tabMaps 280 114 200 226
 foreach ($l in $listGG, $listTDM) { $l.CheckOnClick = $true; $l.IntegralHeight = $false }
 
 function Add-MoveButtons($list, [int]$x) {
@@ -362,13 +428,16 @@ function Add-MoveButtons($list, [int]$x) {
 Add-MoveButtons $listGG 222
 Add-MoveButtons $listTDM 486
 
-[void](New-Ctl Label $tabMaps 16 376 120 20 "TDM score limit:")
-$tdmScore = New-Num $tabMaps 130 374 0 5000
+[void](New-Ctl Label $tabMaps 16 352 112 20 "TDM score limit:")
+$tdmScore = New-Num $tabMaps 130 350 0 5000
 $tdmScore.Increment = 50
-[void](New-Ctl Label $tabMaps 216 376 110 20 "TDM time limit:")
-$tdmTime = New-Num $tabMaps 330 374 0 120
-[void](New-Ctl Label $tabMaps 406 376 100 20 "minutes")
-$mixNote = New-Ctl Label $tabMaps 16 402 510 20 "Mixed mode maps: edit mode_mixed.cfg."
+[void](New-Ctl Label $tabMaps 216 352 112 20 "FFA score limit:")
+$ffaScore = New-Num $tabMaps 330 350 0 5000
+$ffaScore.Increment = 10
+[void](New-Ctl Label $tabMaps 16 382 112 20 "Time limit:")
+$allTime = New-Num $tabMaps 130 380 0 120
+[void](New-Ctl Label $tabMaps 206 382 320 20 "minutes, all modes  (0 = none)")
+$mixNote = New-Ctl Label $tabMaps 16 408 510 20 "Gun Game has its own time limit; S&D's is per round. Mixed mode maps: edit mode_mixed.cfg."
 $mixNote.ForeColor = [Drawing.Color]::Gray
 
 # ---- Server tab
@@ -385,27 +454,60 @@ $svType = New-Ctl ComboBox $tabServer 140 131 380 24
 $svType.DropDownStyle = "DropDownList"
 [void]$svType.Items.AddRange(@("LAN  (Radmin VPN / ZeroTier / same network)", "Internet  (forward UDP port 28960)"))
 
-[void](New-Heading $tabServer 172 "Gameplay")
-$svMaxRank  = New-Ctl CheckBox $tabServer 16 196 500 22 "Give everyone max rank (level 55 + all unlocks)"
-[void](New-Ctl Label $tabServer 16 226 120 20 "Friendly fire:")
-$svFF = New-Ctl ComboBox $tabServer 140 223 200 24
+[void](New-Heading $tabServer 172 "Passwords")
+[void](New-Ctl Label $tabServer 16 200 120 20 "Join password:")
+$pwJoin = New-Ctl TextBox $tabServer 140 197 200 24
+[void](New-Ctl Label $tabServer 346 200 180 20 "(empty = anyone can join)")
+[void](New-Ctl Label $tabServer 16 232 120 20 "Rcon password:")
+$pwRcon = New-Ctl TextBox $tabServer 140 229 200 24
+$pwRcon.UseSystemPasswordChar = $true
+$pwShow = New-Ctl CheckBox $tabServer 346 231 80 22 "Show"
+$pwShow.Add_CheckedChanged({ $pwRcon.UseSystemPasswordChar = -not $pwShow.Checked })
+$pwNote = New-Ctl Label $tabServer 16 258 510 18 "The rcon password also lets this window control the running server."
+
+# ---- Gameplay tab
+[void](New-Heading $tabPlay 10 "Gameplay")
+$svMaxRank  = New-Ctl CheckBox $tabPlay 16 34 500 22 "Give everyone max rank (level 55 + all unlocks)"
+[void](New-Ctl Label $tabPlay 16 64 120 20 "Friendly fire:")
+$svFF = New-Ctl ComboBox $tabPlay 140 61 200 24
 $svFF.DropDownStyle = "DropDownList"
 [void]$svFF.Items.AddRange(@("Off", "On", "Reflect damage", "Shared damage"))
-$svKillcam  = New-Ctl CheckBox $tabServer 16 254 240 22 "Killcam"
-$svHardcore = New-Ctl CheckBox $tabServer 260 254 240 22 "Hardcore (no HUD, low health)"
-$svUav      = New-Ctl CheckBox $tabServer 16 280 240 22 "Radar always on"
-$svOld      = New-Ctl CheckBox $tabServer 260 280 240 22 "Old school (no classes)"
+$svKillcam  = New-Ctl CheckBox $tabPlay 16 92 240 22 "Killcam"
+$svHardcore = New-Ctl CheckBox $tabPlay 260 92 260 22 "Hardcore (no HUD, low health)"
+$svUav      = New-Ctl CheckBox $tabPlay 16 118 240 22 "Radar always on"
+$svOld      = New-Ctl CheckBox $tabPlay 260 118 260 22 "Old school (no classes)"
 
-[void](New-Heading $tabServer 318 "Passwords")
-[void](New-Ctl Label $tabServer 16 346 120 20 "Join password:")
-$pwJoin = New-Ctl TextBox $tabServer 140 343 200 24
-[void](New-Ctl Label $tabServer 346 346 180 20 "(empty = anyone can join)")
-[void](New-Ctl Label $tabServer 16 378 120 20 "Rcon password:")
-$pwRcon = New-Ctl TextBox $tabServer 140 375 200 24
-$pwRcon.UseSystemPasswordChar = $true
-$pwShow = New-Ctl CheckBox $tabServer 346 377 80 22 "Show"
-$pwShow.Add_CheckedChanged({ $pwRcon.UseSystemPasswordChar = -not $pwShow.Checked })
-$pwNote = New-Ctl Label $tabServer 16 404 510 18 "The rcon password also lets this window control the running server."
+[void](New-Heading $tabPlay 158 "Respawn, watching while dead, spawn protection")
+$lblNormal = New-Ctl Label $tabPlay 160 184 160 20 "Normal"
+$lblHard   = New-Ctl Label $tabPlay 340 184 160 20 "Hardcore"
+[void](New-Ctl Label $tabPlay 16 212 140 20 "Respawn delay:")
+$rsNormal = New-Num $tabPlay 160 210 0 60
+[void](New-Ctl Label $tabPlay 236 212 80 20 "seconds")
+$rsHard = New-Num $tabPlay 340 210 0 60
+[void](New-Ctl Label $tabPlay 416 212 80 20 "seconds")
+[void](New-Ctl Label $tabPlay 16 244 140 20 "Watch while dead:")
+$spNormal = New-Ctl ComboBox $tabPlay 160 241 150 24
+$spHard   = New-Ctl ComboBox $tabPlay 340 241 150 24
+foreach ($c in $spNormal, $spHard) {
+    $c.DropDownStyle = "DropDownList"
+    [void]$c.Items.AddRange(@("Nobody (black screen)", "Own team", "Everyone"))
+}
+[void](New-Ctl Label $tabPlay 16 276 140 20 "Spawn protection:")
+$prNormal = New-Num $tabPlay 160 274 0 30
+[void](New-Ctl Label $tabPlay 236 276 80 20 "seconds")
+$prHard = New-Num $tabPlay 340 274 0 30
+[void](New-Ctl Label $tabPlay 416 276 80 20 "seconds")
+$rsNote = New-Ctl Label $tabPlay 16 308 510 52 ("The Hardcore tick above picks which column is used. Respawn delay 0 = right away; Search & Destroy has no respawns. " +
+    "Spawn protection: no damage for that long after spawning, ends early when the player shoots, throws a grenade or knifes. 0 = off.")
+$rsNote.ForeColor = [Drawing.Color]::Gray; $rsNote.UseMnemonic = $false
+# show which column is in use
+$markColumn = {
+    $lblNormal.Font = if ($svHardcore.Checked) { $font } else { $bold }
+    $lblHard.Font = if ($svHardcore.Checked) { $bold } else { $font }
+    $lblNormal.Text = if ($svHardcore.Checked) { "Normal" } else { "Normal  (in use)" }
+    $lblHard.Text = if ($svHardcore.Checked) { "Hardcore  (in use)" } else { "Hardcore" }
+}
+$svHardcore.Add_CheckedChanged($markColumn)
 $pwNote.ForeColor = [Drawing.Color]::Gray
 
 # ---- bottom: server buttons + live controls
@@ -418,7 +520,7 @@ $btnRestart = New-Ctl Button $form 146 506 130 30 "Save + restart server"
 $btnStart   = New-Ctl Button $form 284 506 130 30 "Start server"
 $btnStop    = New-Ctl Button $form 422 506 130 30 "Stop server"
 
-$live = New-Ctl GroupBox $form 8 542 544 100 "Running server (live, no restart)"
+$live = New-Ctl GroupBox $form 8 542 544 136 "Running server (live, no restart)"
 $btnApply   = New-Ctl Button $live 8 24 100 30 "Send settings"
 $btnRestMap = New-Ctl Button $live 114 24 92 30 "Restart map"
 $btnNext    = New-Ctl Button $live 212 24 84 30 "Next map"
@@ -427,8 +529,22 @@ $botNum = New-Num $live 340 28 1 17
 $botNum.Width = 46; $botNum.Value = 5
 $btnBots = New-Ctl Button $live 392 24 70 30 "Add"
 $btnKick = New-Ctl Button $live 468 24 68 30 "Kick all"
-$btnPlayers = New-Ctl Button $live 8 60 100 30 "Players"
-$lblVer = New-Ctl Label $live 114 67 422 20 ""
+[void](New-Ctl Label $live 8 66 34 20 "Map:")
+$liveMap = New-Ctl ComboBox $live 44 63 150 24
+$liveMap.DropDownStyle = "DropDownList"
+$liveMap.MaxDropDownItems = 21
+# sorted by the name players know; the map id is found again when loading
+foreach ($n in @($MapNames.Values | Sort-Object)) { [void]$liveMap.Items.Add($n) }
+$liveMap.SelectedIndex = 0
+[void](New-Ctl Label $live 204 66 40 20 "Mode:")
+$liveMode = New-Ctl ComboBox $live 246 63 150 24
+$liveMode.DropDownStyle = "DropDownList"
+foreach ($n in $GameModes.Keys) { [void]$liveMode.Items.Add($n) }
+$liveMode.SelectedIndex = 0
+$btnLoadMap = New-Ctl Button $live 406 60 130 30 "Load map now"
+$btnPlayers = New-Ctl Button $live 8 96 100 30 "Players"
+$btnRotation = New-Ctl Button $live 114 96 130 30 "Back to rotation"
+$lblVer = New-Ctl Label $live 252 98 284 34 ""
 
 $tip = New-Object Windows.Forms.ToolTip
 $tip.SetToolTip($btnSave, "Saves the settings. A running server uses them after a restart (or after Send settings).")
@@ -436,7 +552,9 @@ $tip.SetToolTip($btnApply, "Saves and sends the settings to the running server, 
 $tip.SetToolTip($btnRestMap, "Reloads the current map so new settings apply now (fresh Gun Game list).`nEveryone reconnects automatically.")
 $tip.SetToolTip($btnNext, "Ends the current map and loads the next one in the rotation (use after changing the mode).")
 $tip.SetToolTip($btnBots, "Adds test bots. They stand still and respawn.")
-$tip.SetToolTip($btnPlayers, "Lists who is on the server and which MaxRank version each player has.")
+$tip.SetToolTip($btnLoadMap, "Loads the chosen map in the chosen mode right away. Everyone reconnects automatically.`nWhen it ends, the server goes on with the normal map rotation.")
+$tip.SetToolTip($btnRotation, "Goes back to the saved map rotation (Maps & Mode tab) right away,`nstarting again from its first map.")
+$tip.SetToolTip($btnPlayers, "Lists who is on the server and which MaxRank version each player has.`nKick, ban and unban players there.")
 
 # ---------------------------------------------------------------- load / save
 
@@ -485,7 +603,14 @@ function Load-Settings {
     Fill-MapList $listGG "gungame"
     Fill-MapList $listTDM "tdm"
     Set-Num $tdmScore (Get-CfgValue $c "scr_war_scorelimit" "750")
-    Set-Num $tdmTime (Get-CfgValue $c "scr_war_timelimit" "10")
+    Set-Num $ffaScore (Get-CfgValue $c "scr_dm_scorelimit" "150")
+    Set-Num $allTime (Get-CfgValue $c "scr_war_timelimit" "10")
+    Set-Num $rsNormal (Get-CfgValue $c "scr_maxrank_respawn_normal" "0")
+    Set-Num $rsHard (Get-CfgValue $c "scr_maxrank_respawn_hardcore" "0")
+    Set-Num $prNormal (Get-CfgValue $c "scr_maxrank_spawnprotect_normal" "3")
+    Set-Num $prHard (Get-CfgValue $c "scr_maxrank_spawnprotect_hardcore" "3")
+    $spNormal.SelectedIndex = [Math]::Min([Math]::Max([int](Get-CfgValue $c "scr_maxrank_spectate_normal" "1"), 0), 2)
+    $spHard.SelectedIndex = [Math]::Min([Math]::Max([int](Get-CfgValue $c "scr_maxrank_spectate_hardcore" "0"), 0), 2)
 
     $svName.Text = Get-CfgValue $c "sv_hostname"
     $svMotd.Text = Get-CfgValue $c "scr_motd"
@@ -497,6 +622,7 @@ function Load-Settings {
     $svHardcore.Checked = (Get-CfgValue $c "scr_hardcore" "0") -ne "0"
     $svUav.Checked = (Get-CfgValue $c "scr_game_forceuav" "0") -ne "0"
     $svOld.Checked = (Get-CfgValue $c "scr_oldschool" "0") -ne "0"
+    & $markColumn
     $pwJoin.Text = Get-CfgValue $p "g_password"
     $pwRcon.Text = Get-CfgValue $p "rcon_password"
 }
@@ -532,7 +658,26 @@ function Save-Settings {
     $mode = if ($modeTDM.Checked) { "tdm" } elseif ($modeMixed.Checked) { "mixed" } else { "gungame" }
     $c = Set-Mode $c $mode
     $c = Set-CfgValue $c "scr_war_scorelimit" ([string][int]$tdmScore.Value)
-    $c = Set-CfgValue $c "scr_war_timelimit" ([string][int]$tdmTime.Value)
+    $c = Set-CfgValue $c "scr_dm_scorelimit" ([string][int]$ffaScore.Value)
+    # one time limit for every mode (S&D's is per round, Gun Game has its own)
+    foreach ($gt in "dm", "war", "dom", "koth", "sab") {
+        $c = Set-CfgValue $c "scr_$($gt)_timelimit" ([string][int]$allTime.Value)
+    }
+
+    # Normal and Hardcore keep their own respawn delay and spectating; the
+    # pair that matches the Hardcore tick goes into the dvars the game reads
+    $c = Set-CfgValue $c "scr_maxrank_respawn_normal" ([string][int]$rsNormal.Value)
+    $c = Set-CfgValue $c "scr_maxrank_respawn_hardcore" ([string][int]$rsHard.Value)
+    $c = Set-CfgValue $c "scr_maxrank_spawnprotect_normal" ([string][int]$prNormal.Value)
+    $c = Set-CfgValue $c "scr_maxrank_spawnprotect_hardcore" ([string][int]$prHard.Value)
+    $c = Set-CfgValue $c "scr_maxrank_spectate_normal" ([string]$spNormal.SelectedIndex)
+    $c = Set-CfgValue $c "scr_maxrank_spectate_hardcore" ([string]$spHard.SelectedIndex)
+    $respawn = if ($svHardcore.Checked) { $rsHard.Value } else { $rsNormal.Value }
+    $spectate = if ($svHardcore.Checked) { $spHard.SelectedIndex } else { $spNormal.SelectedIndex }
+    $c = Set-CfgValue $c "scr_game_spectatetype" ([string]$spectate)
+    foreach ($gt in "dm", "war", "dom", "koth", "sab") {
+        $c = Set-CfgValue $c "scr_$($gt)_playerrespawndelay" ([string][int]$respawn)
+    }
 
     $c = Set-CfgValue $c "sv_hostname" $svName.Text
     $c = Set-CfgValue $c "scr_motd" $svMotd.Text
@@ -610,8 +755,27 @@ $btnApply.Add_Click({
 $btnRestMap.Add_Click({
     $map = Get-RconDvar "mapname"
     if (-not $map -or $map -notmatch '^mp_\w+$') { Update-Status (Invoke-Rcon "mapname").Message; return }
-    $r = Invoke-MapChange "map $map"
+    # a Free-for-all map loaded with "Load map now" stays Free-for-all (and Gun Game stays Gun Game)
+    $before = @()
+    if ((Get-RconDvar "g_gametype") -eq "dm") {
+        $gg = Get-RconDvar "scr_gungame_active"
+        if ($gg -eq "0" -or $gg -eq "1") { $before = @("set scr_gungame_once $gg") }
+    }
+    $r = Invoke-MapChange "map $map" $before
     if ($r.Ok) { Update-Status "Reloading $map with the new settings. Players reconnect automatically." }
+    else { Update-Status $r.Message }
+})
+$btnRotation.Add_Click({
+    $r = Invoke-BackToRotation
+    if ($r.Ok) { $script:ModeChanged = $false; Update-Status "Back to the normal map rotation, from its first map." }
+    else { Update-Status $r.Message }
+})
+$btnLoadMap.Add_Click({
+    $name = [string]$liveMap.SelectedItem
+    $map = @($MapNames.Keys | Where-Object { $MapNames[$_] -eq $name })[0]
+    $mode = [string]$liveMode.SelectedItem
+    $r = Invoke-LoadMap $map $mode
+    if ($r.Ok) { Update-Status "Loading $name as $mode. Players reconnect automatically; then the rotation goes on." }
     else { Update-Status $r.Message }
 })
 $btnNext.Add_Click({
@@ -652,24 +816,73 @@ $btnPlayers.Add_Click({
     if ($players -is [string]) { Update-Status $players; return }
     Update-Status ""
 
+    $bans = Get-Bans
+
     $dlg = New-Object Windows.Forms.Form
     $dlg.Text = "Players"
-    $dlg.ClientSize = New-Object Drawing.Size (520, 330)
+    $dlg.ClientSize = New-Object Drawing.Size (520, 470)
     $dlg.FormBorderStyle = "FixedDialog"; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
     $dlg.StartPosition = "CenterParent"; $dlg.Font = $font
     [void](New-Ctl Label $dlg 10 10 500 36 ($lblVer.Text + "`nPlayers who show an old version should run the newest Install.bat."))
-    $lv = New-Ctl ListView $dlg 10 50 500 236
-    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.HeaderStyle = "Nonclickable"
+    $lv = New-Ctl ListView $dlg 10 50 500 200
+    $lv.View = "Details"; $lv.FullRowSelect = $true; $lv.HeaderStyle = "Nonclickable"; $lv.MultiSelect = $false
     [void]$lv.Columns.Add("Player", 150); [void]$lv.Columns.Add("Score", 50)
     [void]$lv.Columns.Add("Ping", 50); [void]$lv.Columns.Add("MaxRank version", 245)
     foreach ($p in $players) {
         $item = New-Object Windows.Forms.ListViewItem ($p.Name)
         [void]$item.SubItems.Add($p.Score); [void]$item.SubItems.Add($p.Ping); [void]$item.SubItems.Add($p.Version)
         if ($p.Version -match '^v' -and $p.Version -ne "v$MaxRankVersion") { $item.ForeColor = [Drawing.Color]::DarkRed }
+        $item.Tag = $p
         [void]$lv.Items.Add($item)
     }
     if (-not $players.Count) { [void]$lv.Items.Add("(nobody on the server)") }
-    $ok = New-Ctl Button $dlg 420 294 90 28 "Close"
+
+    $btnKickP = New-Ctl Button $dlg 10 256 110 28 "Kick"
+    $btnBanP  = New-Ctl Button $dlg 126 256 110 28 "Kick + ban"
+    $kickNote = New-Ctl Label $dlg 244 261 266 20 "Kick: can come back right away."
+    $kickNote.ForeColor = [Drawing.Color]::Gray
+
+    $banHead = New-Ctl Label $dlg 10 298 500 20 "Banned  (kept out until you unban them, or the server restarts)"
+    $banHead.Font = $bold
+    $banList = New-Ctl ListBox $dlg 10 320 380 104
+    $btnUnban = New-Ctl Button $dlg 400 320 110 28 "Unban"
+    $dlgStatus = New-Ctl Label $dlg 10 436 400 28 ""
+    $dlgStatus.AutoEllipsis = $true
+
+    $fillBans = {
+        param($names)
+        $banList.Items.Clear()
+        foreach ($n in @($names)) { [void]$banList.Items.Add($n) }
+        if ($null -eq $names) { [void]$banList.Items.Add("(could not read the ban list)") }
+        elseif (-not $banList.Items.Count) { [void]$banList.Items.Add("(nobody)") }
+    }
+    & $fillBans $bans
+
+    $doKick = {
+        param($sender, $e)
+        $ban = ($sender -eq $btnBanP)
+        if ($lv.SelectedItems.Count -eq 0 -or -not $lv.SelectedItems[0].Tag) { $dlgStatus.Text = "Pick a player in the list first."; return }
+        $item = $lv.SelectedItems[0]; $p = $item.Tag
+        $q = if ($ban) { "Kick and ban $($p.Name)? They can't come back until you unban them." } else { "Kick $($p.Name)? They can join again right away." }
+        if ([Windows.Forms.MessageBox]::Show($q, "MaxRank Server Control", "YesNo") -ne "Yes") { return }
+        $r = Invoke-Kick $p -Ban:$ban
+        if (-not $r.Ok) { $dlgStatus.Text = $r.Message; return }
+        $lv.Items.Remove($item)
+        $dlgStatus.Text = if ($ban) { "Kicked and banned $($p.Name)." } else { "Kicked $($p.Name)." }
+        if ($ban) { & $fillBans (Get-Bans) }
+    }
+    $btnKickP.Add_Click($doKick); $btnBanP.Add_Click($doKick)
+
+    $btnUnban.Add_Click({
+        $name = [string]$banList.SelectedItem
+        if (-not $name -or $name -match '^\(') { $dlgStatus.Text = "Pick a name in the banned list first."; return }
+        $r = Invoke-Unban $name
+        if (-not $r.Ok) { $dlgStatus.Text = $r.Message; return }
+        $dlgStatus.Text = "Unbanned $name. They can join again."
+        & $fillBans (Get-Bans)
+    })
+
+    $ok = New-Ctl Button $dlg 420 436 90 28 "Close"
     $dlg.AcceptButton = $ok; $dlg.CancelButton = $ok
     $ok.Add_Click({ $dlg.Close() })
     [void]$dlg.ShowDialog($form)

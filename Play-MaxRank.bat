@@ -8,4 +8,4 @@ if not exist "iw3mp.exe" (
     pause
     exit /b 1
 )
-start "" "iw3mp.exe" +set fs_game mods/maxrank +setu maxrank_ver 13
+start "" "iw3mp.exe" +set fs_game mods/maxrank +setu maxrank_ver 16
